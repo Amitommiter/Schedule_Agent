@@ -1,7 +1,8 @@
-import { execFile } from "node:child_process";
 import dns from "node:dns/promises";
+import https from "node:https";
 import net from "node:net";
-import { promisify } from "node:util";
+import tls from "node:tls";
+import { LETSENCRYPT_ROOT_YR_PEM, LETSENCRYPT_YR1_PEM } from "./certs";
 import {
   DEFAULT_ATTENDANCE_PATH,
   DEFAULT_TIMETABLE_PATH,
@@ -26,7 +27,10 @@ import type {
   SyncedPortalSnapshot,
 } from "./types";
 
-const execFileAsync = promisify(execFile);
+const portalHttpsAgent = new https.Agent({
+  keepAlive: true,
+  ca: [...tls.rootCertificates, LETSENCRYPT_YR1_PEM, LETSENCRYPT_ROOT_YR_PEM],
+});
 
 function isPrivateIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -80,113 +84,132 @@ class PortalHttpSession {
     return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
   }
 
-  private ingestSetCookie(headerLine: string): void {
-    const pair = headerLine.split(";")[0]?.trim();
-    if (!pair) return;
-    const eq = pair.indexOf("=");
-    if (eq <= 0) return;
-    const name = pair.slice(0, eq).trim();
-    const val = pair.slice(eq + 1).trim();
-    if (val) {
-      this.cookies.set(name, val);
-    } else {
-      this.cookies.delete(name);
-    }
-  }
-
-  private parseCurlOutput(raw: string): HttpResult {
-    const marker = "\n__EFFECTIVE_URL__:";
-    const markerIdx = raw.lastIndexOf(marker);
-    const finalUrl = markerIdx === -1 ? "" : raw.slice(markerIdx + marker.length).trim();
-    let rest = markerIdx === -1 ? raw : raw.slice(0, markerIdx);
-
-    while (/^HTTP\/\d(?:\.\d)?\s+\d+/i.test(rest)) {
-      const sepCrlf = rest.indexOf("\r\n\r\n");
-      const sepLf = rest.indexOf("\n\n");
-      const sepIdx =
-        sepCrlf !== -1 && (sepLf === -1 || sepCrlf < sepLf) ? sepCrlf : sepLf;
-      const sepLen = sepIdx === sepCrlf ? 4 : 2;
-      if (sepIdx === -1) break;
-
-      const headerBlock = rest.slice(0, sepIdx);
-      for (const line of headerBlock.split(/\r?\n/)) {
-        const match = line.match(/^set-cookie:\s*(.+)$/i);
-        if (match) this.ingestSetCookie(match[1]);
+  private ingestSetCookies(rawHeader: string | string[] | undefined): void {
+    if (!rawHeader) return;
+    const list = Array.isArray(rawHeader) ? rawHeader : [rawHeader];
+    for (const headerLine of list) {
+      const pair = headerLine.split(";")[0]?.trim();
+      if (!pair) continue;
+      const eq = pair.indexOf("=");
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const val = pair.slice(eq + 1).trim();
+      if (val) {
+        this.cookies.set(name, val);
+      } else {
+        this.cookies.delete(name);
       }
-      rest = rest.slice(sepIdx + sepLen);
     }
-
-    if (finalUrl && !finalUrl.startsWith(`https://${this.host}/`)) {
-      throw new Error(`Unexpected redirect outside ${this.host}`);
-    }
-
-    return { html: rest, finalUrl };
   }
 
-  private async runCurl(
-    url: string,
+  private requestOnce(
+    urlString: string,
     method: "GET" | "POST",
     formBody?: string
-  ): Promise<HttpResult> {
-    const cfgLines = [
-      `url = "${url}"`,
-      `request = "${method}"`,
-      `user-agent = "Mozilla/5.0 (compatible; DU-Portal-Sync/1.0)"`,
-    ];
-    const cookie = this.cookieHeader();
-    if (cookie) {
-      cfgLines.push(`header = "Cookie: ${cookie.replace(/"/g, '\\"')}"`);
-    }
-    if (method === "POST") {
-      cfgLines.push(`header = "Content-Type: application/x-www-form-urlencoded"`);
-      cfgLines.push(`data-raw = "${(formBody ?? "").replace(/"/g, '\\"')}"`);
-    }
-
+  ): Promise<{
+    statusCode: number;
+    location?: string;
+    body: string;
+  }> {
     return new Promise((resolve, reject) => {
-      const child = execFile(
-        "curl",
-        [
-          "-fsSLi",
-          "--proto",
-          "=https",
-          "--tlsv1.2",
-          "--max-redirs",
-          "5",
-          "--max-time",
-          "20",
-          "-w",
-          "\n__EFFECTIVE_URL__:%{url_effective}\n",
-          "-K",
-          "-",
-        ],
-        { maxBuffer: 8 * 1024 * 1024 },
-        (error, stdout) => {
-          if (error) {
-            reject(
-              new Error(`Could not connect to https://${this.host}: ${error.message.split("\n")[0]}`)
-            );
-            return;
-          }
-          try {
-            resolve(this.parseCurlOutput(stdout));
-          } catch (parseErr) {
-            reject(parseErr);
-          }
+      const headers: Record<string, string> = {
+        "User-Agent": "Mozilla/5.0 (compatible; DU-Portal-Sync/1.0)",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      };
+      const cookie = this.cookieHeader();
+      if (cookie) {
+        headers.Cookie = cookie;
+      }
+      if (method === "POST") {
+        headers["Content-Type"] = "application/x-www-form-urlencoded";
+        headers["Content-Length"] = String(Buffer.byteLength(formBody ?? "", "utf8"));
+      }
+
+      const req = https.request(
+        urlString,
+        {
+          method,
+          headers,
+          agent: portalHttpsAgent,
+          timeout: 20000,
+        },
+        (res) => {
+          this.ingestSetCookies(res.headers["set-cookie"]);
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            resolve({
+              statusCode: res.statusCode ?? 0,
+              location: res.headers.location,
+              body: Buffer.concat(chunks).toString("utf8"),
+            });
+          });
         }
       );
 
-      child.stdin?.write(cfgLines.join("\n"));
-      child.stdin?.end();
+      req.on("timeout", () => {
+        req.destroy(new Error(`Request to https://${this.host} timed out.`));
+      });
+      req.on("error", (err) => {
+        reject(new Error(`Could not connect to https://${this.host}: ${err.message}`));
+      });
+
+      if (method === "POST" && formBody) {
+        req.write(formBody);
+      }
+      req.end();
     });
   }
 
+  private async requestWithRedirects(
+    path: string,
+    method: "GET" | "POST",
+    formBody?: string
+  ): Promise<HttpResult> {
+    let currentUrl = `https://${this.host}${path}`;
+    let currentMethod: "GET" | "POST" = method;
+    let currentBody = formBody;
+
+    for (let hop = 0; hop <= 5; hop++) {
+      const res = await this.requestOnce(currentUrl, currentMethod, currentBody);
+
+      if (
+        (res.statusCode === 301 ||
+          res.statusCode === 302 ||
+          res.statusCode === 303 ||
+          res.statusCode === 307 ||
+          res.statusCode === 308) &&
+        res.location
+      ) {
+        const nextParsed = new URL(res.location, currentUrl);
+        if (nextParsed.protocol !== "https:" || nextParsed.hostname !== this.host) {
+          throw new Error(`Unexpected redirect outside https://${this.host}`);
+        }
+        currentUrl = nextParsed.toString();
+        if (res.statusCode !== 307 && res.statusCode !== 308) {
+          currentMethod = "GET";
+          currentBody = undefined;
+        }
+        continue;
+      }
+
+      if (res.statusCode < 200 || res.statusCode >= 400) {
+        throw new Error(`College portal returned HTTP ${res.statusCode}.`);
+      }
+
+      return { html: res.body, finalUrl: currentUrl };
+    }
+
+    throw new Error(`Too many redirects from https://${this.host}`);
+  }
+
   async get(path: string): Promise<HttpResult> {
-    return this.runCurl(`https://${this.host}${path}`, "GET");
+    return this.requestWithRedirects(path, "GET");
   }
 
   async post(path: string, formData: Record<string, string>): Promise<HttpResult> {
     const body = new URLSearchParams(formData).toString();
-    return this.runCurl(`https://${this.host}${path}`, "POST", body);
+    return this.requestWithRedirects(path, "POST", body);
   }
 }
 
@@ -370,6 +393,3 @@ export async function syncStudentPortal(
     syncedAt: new Date().toISOString(),
   };
 }
-
-// Re-export promisified execFile helper cleanly if future portal endpoints need it
-export { execFileAsync };

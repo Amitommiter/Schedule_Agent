@@ -1,17 +1,55 @@
 import { execFile } from "node:child_process";
 import { NextResponse } from "next/server";
-import { promisify } from "node:util";
 import { syncStudentPortal } from "@/lib/portal/serverClient";
 import type { PortalSyncRequestPayload } from "@/lib/portal/types";
-
-const execFileAsync = promisify(execFile);
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 class AuthVerificationError extends Error {}
 
-function curlJsonPost(url: string, payloadObj: Record<string, string>): Promise<{ status: number; body: string }> {
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  "https://schedules-6514e.web.app",
+  "https://schedules-6514e.firebaseapp.com",
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+]);
+
+function getAllowedOrigins(): Set<string> {
+  const allowed = new Set(DEFAULT_ALLOWED_ORIGINS);
+  const externalUrl = process.env.RENDER_EXTERNAL_URL?.trim();
+  if (externalUrl) {
+    try {
+      allowed.add(new URL(externalUrl).origin);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  const extra = process.env.PORTAL_ALLOWED_ORIGINS ?? "";
+  for (const item of extra.split(",")) {
+    const trimmed = item.trim();
+    if (trimmed) allowed.add(trimmed);
+  }
+  return allowed;
+}
+
+function corsHeaders(request: Request): Record<string, string> {
+  const origin = request.headers.get("origin")?.trim() ?? "";
+  const headers: Record<string, string> = {
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    Vary: "Origin",
+  };
+  if (origin && getAllowedOrigins().has(origin)) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+  return headers;
+}
+
+function curlJsonPost(
+  url: string,
+  payloadObj: Record<string, string>
+): Promise<{ status: number; body: string }> {
   const escapedBody = JSON.stringify(payloadObj).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   const cfg = [
     `url = "${url}"`,
@@ -38,7 +76,9 @@ function curlJsonPost(url: string, payloadObj: Record<string, string>): Promise<
       { maxBuffer: 1024 * 1024 },
       (error, stdout) => {
         if (error) {
-          reject(new Error(`Unable to verify sign-in session: ${error.message.split("\n")[0]}`));
+          reject(
+            new Error(`Unable to verify sign-in session: ${error.message.split("\n")[0]}`)
+          );
           return;
         }
         const marker = "\n__HTTP_STATUS__:";
@@ -59,13 +99,32 @@ async function verifyFirebaseIdToken(idToken: string): Promise<string> {
     throw new AuthVerificationError("Invalid sign-in token. Refresh and sign in again.");
   }
 
-  const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
+  const apiKey =
+    process.env.NEXT_PUBLIC_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY;
   if (!apiKey) {
     throw new Error("Server authentication configuration is incomplete.");
   }
 
   const url = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`;
-  const { status, body } = await curlJsonPost(url, { idToken });
+  const useProxyCurl = Boolean(process.env.HTTPS_PROXY || process.env.https_proxy);
+
+  let status = 0;
+  let body = "";
+
+  if (useProxyCurl) {
+    const out = await curlJsonPost(url, { idToken });
+    status = out.status;
+    body = out.body;
+  } else {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken }),
+      cache: "no-store",
+    });
+    status = res.status;
+    body = await res.text();
+  }
 
   if (status !== 200) {
     throw new AuthVerificationError("Session expired or invalid. Sign in again to sync.");
@@ -79,14 +138,23 @@ async function verifyFirebaseIdToken(idToken: string): Promise<string> {
   return uid;
 }
 
+export async function OPTIONS(request: Request) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: corsHeaders(request),
+  });
+}
+
 export async function POST(request: Request) {
+  const headers = corsHeaders(request);
+
   try {
     const authHeader = request.headers.get("authorization") ?? "";
     const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (!token) {
       return NextResponse.json(
         { error: "Sign in first before syncing your college portal." },
-        { status: 401 }
+        { status: 401, headers }
       );
     }
 
@@ -96,7 +164,7 @@ export async function POST(request: Request) {
     if (!body.collegeHost || !body.rollNo || !body.studentName) {
       return NextResponse.json(
         { error: "College, Roll No., and Student Name are required." },
-        { status: 400 }
+        { status: 400, headers }
       );
     }
 
@@ -112,13 +180,11 @@ export async function POST(request: Request) {
       attendancePath: body.attendancePath ? String(body.attendancePath) : undefined,
     });
 
-    return NextResponse.json(snapshot, { status: 200 });
+    return NextResponse.json(snapshot, { status: 200, headers });
   } catch (err) {
     const status = err instanceof AuthVerificationError ? 401 : 400;
     const message =
       err instanceof Error ? err.message : "Failed to fetch timetable and attendance.";
-    return NextResponse.json({ error: message }, { status });
+    return NextResponse.json({ error: message }, { status, headers });
   }
 }
-
-export { execFileAsync };
