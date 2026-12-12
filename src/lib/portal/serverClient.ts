@@ -27,10 +27,23 @@ import type {
   SyncedPortalSnapshot,
 } from "./types";
 
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 const portalHttpsAgent = new https.Agent({
-  keepAlive: true,
+  keepAlive: false,
   ca: [...tls.rootCertificates, LETSENCRYPT_YR1_PEM, LETSENCRYPT_ROOT_YR_PEM],
 });
+
+export class PortalUpstreamError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: 502 | 504 = 502
+  ) {
+    super(message);
+    this.name = "PortalUpstreamError";
+  }
+}
 
 function isPrivateIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -75,6 +88,7 @@ interface HttpResult {
 class PortalHttpSession {
   private readonly cookies = new Map<string, string>();
   private readonly host: string;
+  private lastUrl?: string;
 
   constructor(host: string) {
     this.host = host;
@@ -105,16 +119,26 @@ class PortalHttpSession {
   private requestOnce(
     urlString: string,
     method: "GET" | "POST",
-    formBody?: string
+    formBody?: string,
+    timeoutMs = 20000
   ): Promise<{
     statusCode: number;
     location?: string;
     body: string;
+    timings: { dnsMs: number; tcpMs: number; tlsMs: number; totalMs: number };
   }> {
     return new Promise((resolve, reject) => {
+      const startedAt = Date.now();
+      let phase: "dns" | "tcp" | "tls" | "http" = "dns";
+      let dnsDoneAt = startedAt;
+      let tcpDoneAt = startedAt;
+      let tlsDoneAt = startedAt;
+
       const headers: Record<string, string> = {
-        "User-Agent": "Mozilla/5.0 (compatible; DU-Portal-Sync/1.0)",
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "User-Agent": BROWSER_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
       };
       const cookie = this.cookieHeader();
       if (cookie) {
@@ -123,6 +147,10 @@ class PortalHttpSession {
       if (method === "POST") {
         headers["Content-Type"] = "application/x-www-form-urlencoded";
         headers["Content-Length"] = String(Buffer.byteLength(formBody ?? "", "utf8"));
+        headers.Origin = `https://${this.host}`;
+        if (this.lastUrl) {
+          headers.Referer = this.lastUrl;
+        }
       }
 
       const req = https.request(
@@ -131,27 +159,73 @@ class PortalHttpSession {
           method,
           headers,
           agent: portalHttpsAgent,
-          timeout: 20000,
+          family: 4,
+          timeout: timeoutMs,
         },
         (res) => {
           this.ingestSetCookies(res.headers["set-cookie"]);
           const chunks: Buffer[] = [];
           res.on("data", (chunk: Buffer) => chunks.push(chunk));
           res.on("end", () => {
+            const totalMs = Date.now() - startedAt;
+            this.lastUrl = urlString;
             resolve({
               statusCode: res.statusCode ?? 0,
               location: res.headers.location,
               body: Buffer.concat(chunks).toString("utf8"),
+              timings: {
+                dnsMs: dnsDoneAt - startedAt,
+                tcpMs: tcpDoneAt - dnsDoneAt,
+                tlsMs: tlsDoneAt - tcpDoneAt,
+                totalMs,
+              },
             });
           });
         }
       );
 
+      req.on("socket", (socket) => {
+        socket.on("lookup", () => {
+          dnsDoneAt = Date.now();
+          phase = "tcp";
+        });
+        socket.on("connect", () => {
+          tcpDoneAt = Date.now();
+          phase = "tls";
+        });
+        socket.on("secureConnect", () => {
+          tlsDoneAt = Date.now();
+          phase = "http";
+        });
+      });
+
       req.on("timeout", () => {
-        req.destroy(new Error(`Request to https://${this.host} timed out.`));
+        const elapsed = Date.now() - startedAt;
+        console.error(
+          `[portal-sync] timeout host=${this.host} method=${method} phase=${phase} elapsedMs=${elapsed}`
+        );
+        req.destroy(
+          new PortalUpstreamError(
+            `Request to https://${this.host} timed out during ${phase} (${elapsed}ms).`,
+            504
+          )
+        );
       });
       req.on("error", (err) => {
-        reject(new Error(`Could not connect to https://${this.host}: ${err.message}`));
+        if (err instanceof PortalUpstreamError) {
+          reject(err);
+          return;
+        }
+        const elapsed = Date.now() - startedAt;
+        console.error(
+          `[portal-sync] socket-error host=${this.host} method=${method} phase=${phase} elapsedMs=${elapsed} err=${err.message}`
+        );
+        reject(
+          new PortalUpstreamError(
+            `Could not connect to https://${this.host} (${phase}): ${err.message}`,
+            502
+          )
+        );
       });
 
       if (method === "POST" && formBody) {
@@ -194,13 +268,29 @@ class PortalHttpSession {
       }
 
       if (res.statusCode < 200 || res.statusCode >= 400) {
+        if (res.statusCode >= 500) {
+          throw new PortalUpstreamError(`College portal returned HTTP ${res.statusCode}.`, 502);
+        }
         throw new Error(`College portal returned HTTP ${res.statusCode}.`);
       }
 
       return { html: res.body, finalUrl: currentUrl };
     }
 
-    throw new Error(`Too many redirects from https://${this.host}`);
+    throw new PortalUpstreamError(`Too many redirects from https://${this.host}`, 502);
+  }
+
+  async probe(path = "/Internet/Student/Login.aspx"): Promise<{
+    statusCode: number;
+    timings: { dnsMs: number; tcpMs: number; tlsMs: number; totalMs: number };
+    hasViewState: boolean;
+  }> {
+    const res = await this.requestOnce(`https://${this.host}${path}`, "GET", undefined, 10000);
+    return {
+      statusCode: res.statusCode,
+      timings: res.timings,
+      hasViewState: /__VIEWSTATE/i.test(res.body),
+    };
   }
 
   async get(path: string): Promise<HttpResult> {
@@ -392,4 +482,14 @@ export async function syncStudentPortal(
     attendanceSummary: parsedBoth.summary,
     syncedAt: new Date().toISOString(),
   };
+}
+
+export async function probePortalHost(rawHost: string) {
+  const host = normalizePortalHost(rawHost);
+  if (!host) {
+    throw new Error("Invalid college portal host.");
+  }
+  await assertPublicHost(host);
+  const session = new PortalHttpSession(host);
+  return session.probe();
 }

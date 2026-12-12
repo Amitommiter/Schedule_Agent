@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { NextResponse } from "next/server";
-import { syncStudentPortal } from "@/lib/portal/serverClient";
+import { PortalUpstreamError, syncStudentPortal } from "@/lib/portal/serverClient";
 import type { PortalSyncRequestPayload } from "@/lib/portal/types";
 
 export const runtime = "nodejs";
@@ -182,7 +182,12 @@ export async function POST(request: Request) {
 
     return NextResponse.json(snapshot, { status: 200, headers });
   } catch (err) {
-    const status = err instanceof AuthVerificationError ? 401 : 400;
+    const status =
+      err instanceof AuthVerificationError
+        ? 401
+        : err instanceof PortalUpstreamError
+          ? err.statusCode
+          : 400;
     const message =
       err instanceof Error ? err.message : "Failed to fetch timetable and attendance.";
     return NextResponse.json({ error: message }, { status, headers });
