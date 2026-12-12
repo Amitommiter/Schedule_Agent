@@ -9,6 +9,8 @@
           "https://schedules-6514e.firebaseapp.com/__/auth/handler",
           "https://schedules-6514e.web.app/__/auth/handler",
           "https://schedules-6514e.web.app",
+          "https://schedule-agent-portal.onrender.com/__/auth/handler",
+          "https://schedule-agent-portal.onrender.com",
           "http://localhost:3000/__/auth/handler",
           "http://localhost:3000"
         ]
