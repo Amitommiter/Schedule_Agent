@@ -1,0 +1,260 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes the following data structures:
+    //
+    // Collection: users
+    // Document ID: {userId} (must match authenticated Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, immutable, must equal userId) - User's Firebase Auth UID
+    //   - email: string (required, 0..320 chars) - User's email address
+    //   - displayName: string (required, 1..80 chars) - User's display name
+    //   - createdAt: timestamp (required, immutable, == request.time on create) - Creation time
+    //   - updatedAt: timestamp (required, == request.time on create and update) - Last sync time
+    //
+    // Subcollection: users/{userId}/schedules
+    // Document ID: {scheduleId} (auto-generated Firestore document ID)
+    // Fields:
+    //   - title: string (required, 1..120 chars) - Schedule title
+    //   - notes: string (required, 0..1000 chars) - Optional schedule notes
+    //   - startTime: timestamp (required) - Schedule start timestamp
+    //   - endTime: timestamp (required, >= startTime) - Schedule end timestamp
+    //   - status: string (required, in ['scheduled', 'completed', 'cancelled']) - Item status
+    //   - priority: string (required, in ['low', 'medium', 'high']) - Item priority
+    //   - ownerUid: string (required, immutable, must equal userId) - Owner's Firebase Auth UID
+    //   - createdAt: timestamp (required, immutable, == request.time on create) - Creation time
+    //   - updatedAt: timestamp (required, == request.time on create and update) - Last update time
+    //
+    // Subcollection: users/{userId}/portals
+    // Document ID: current (enforced portalId == 'current')
+    // Fields (no portal passwords/DOB ever stored):
+    //   - ownerUid: string (required, immutable, must equal userId) - Owner's Firebase Auth UID
+    //   - collegeHost: string (required, 3..120 chars) - College portal host
+    //   - collegeName: string (required, 0..160 chars) - College display name
+    //   - collegeRollNo: string (required, 1..40 chars) - College roll number
+    //   - examRollNo: string (required, 0..40 chars) - Exam roll number
+    //   - studentName: string (required, 1..120 chars) - Student name
+    //   - course: string (required, 0..160 chars) - Enrolled course
+    //   - part: string (required, 0..20 chars) - Academic part
+    //   - semester: string (required, 0..20 chars) - Academic semester
+    //   - timetableJson: string (required, 2..100000 chars) - Serialized timetable array JSON
+    //   - attendanceJson: string (required, 2..200000 chars) - Serialized attendance array JSON
+    //   - totalDelivered: int (required, 0..100000) - Total lectures delivered
+    //   - totalAttended: int (required, 0..100000) - Total lectures attended
+    //   - percentIncludingMedical: number (required, 0..100) - Attendance percentage
+    //   - syncedAt: timestamp (required, bounded >= 2020-01-01 and <= request.time + 5m) - Sync timestamp
+    //   - updatedAt: timestamp (required, == request.time on create and update) - Last write time
+    //
+    // Queries supported:
+    //   - getDoc(doc(db, "users", uid))
+    //   - collection(db, "users", uid, "schedules") with orderBy("startTime", "asc")
+    //   - onSnapshot(doc(db, "users", uid, "portals", "current"))
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated Firebase Auth user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path resource
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user owns the existing user document via its uid field
+    function isDocOwner() {
+      return isAuthenticated() &&
+        'uid' in resource.data &&
+        request.auth.uid == resource.data.uid;
+    }
+
+    // Verify uid field matches the authenticated user on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate that all required fields exist in the incoming document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the incoming document contains only allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate string type and inclusive length bounds
+    function validStringLength(field, minLen, maxLen) {
+      return field in request.resource.data &&
+        request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate that immutable fields are not modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    // Validate user profile schema on both create and update
+    function isValidUser(data, userId) {
+      return hasRequiredFields(['uid', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields(['uid', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.uid is string &&
+        data.uid == userId &&
+        validStringLength('email', 0, 320) &&
+        validStringLength('displayName', 1, 80) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // Validate schedule item schema on both create and update
+    function isValidSchedule(data, userId) {
+      return hasRequiredFields([
+          'title', 'notes', 'startTime', 'endTime',
+          'status', 'priority', 'ownerUid', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'title', 'notes', 'startTime', 'endTime',
+          'status', 'priority', 'ownerUid', 'createdAt', 'updatedAt'
+        ]) &&
+        validStringLength('title', 1, 120) &&
+        validStringLength('notes', 0, 1000) &&
+        data.startTime is timestamp &&
+        data.endTime is timestamp &&
+        data.endTime >= data.startTime &&
+        data.status is string &&
+        data.status in ['scheduled', 'completed', 'cancelled'] &&
+        data.priority is string &&
+        data.priority in ['low', 'medium', 'high'] &&
+        data.ownerUid is string &&
+        data.ownerUid == userId &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // Validate synced college portal snapshot schema on both create and update
+    function isValidPortal(data, userId) {
+      return hasRequiredFields([
+          'ownerUid', 'collegeHost', 'collegeName', 'collegeRollNo', 'examRollNo',
+          'studentName', 'course', 'part', 'semester', 'timetableJson', 'attendanceJson',
+          'totalDelivered', 'totalAttended', 'percentIncludingMedical', 'syncedAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'ownerUid', 'collegeHost', 'collegeName', 'collegeRollNo', 'examRollNo',
+          'studentName', 'course', 'part', 'semester', 'timetableJson', 'attendanceJson',
+          'totalDelivered', 'totalAttended', 'percentIncludingMedical', 'syncedAt', 'updatedAt'
+        ]) &&
+        data.ownerUid is string &&
+        data.ownerUid == userId &&
+        validStringLength('collegeHost', 3, 120) &&
+        validStringLength('collegeName', 0, 160) &&
+        validStringLength('collegeRollNo', 1, 40) &&
+        validStringLength('examRollNo', 0, 40) &&
+        validStringLength('studentName', 1, 120) &&
+        validStringLength('course', 0, 160) &&
+        validStringLength('part', 0, 20) &&
+        validStringLength('semester', 0, 20) &&
+        validStringLength('timetableJson', 2, 100000) &&
+        validStringLength('attendanceJson', 2, 200000) &&
+        data.totalDelivered is int &&
+        data.totalDelivered >= 0 &&
+        data.totalDelivered <= 100000 &&
+        data.totalAttended is int &&
+        data.totalAttended >= 0 &&
+        data.totalAttended <= 100000 &&
+        data.percentIncludingMedical is number &&
+        data.percentIncludingMedical >= 0 &&
+        data.percentIncludingMedical <= 100 &&
+        data.syncedAt is timestamp &&
+        data.syncedAt >= timestamp.date(2020, 1, 1) &&
+        data.syncedAt <= request.time + duration.value(5, 'm') &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // User profile documents: owner-only get, create, and update (disallow list and delete)
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) &&
+        uidUnchanged() &&
+        isValidUser(request.resource.data, userId) &&
+        request.resource.data.createdAt == request.time;
+      allow update: if isOwner(userId) &&
+        isDocOwner() &&
+        uidNotModified() &&
+        isValidUser(request.resource.data, userId) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if false;
+
+      // User schedule items: full owner-only CRUD with strict schema & immutability
+      match /schedules/{scheduleId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidSchedule(request.resource.data, userId) &&
+          request.resource.data.createdAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidSchedule(request.resource.data, userId) &&
+          areImmutableFieldsUnchanged(['ownerUid', 'createdAt']) &&
+          'ownerUid' in resource.data &&
+          resource.data.ownerUid == request.auth.uid &&
+          request.resource.data.ownerUid == resource.data.ownerUid &&
+          request.resource.data.createdAt == resource.data.createdAt;
+        allow delete: if isOwner(userId) &&
+          'ownerUid' in resource.data &&
+          resource.data.ownerUid == request.auth.uid;
+      }
+
+      // User synced college portal snapshot: single-doc ("current") owner-only CRUD (no passwords)
+      match /portals/{portalId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          portalId == 'current' &&
+          isValidPortal(request.resource.data, userId);
+        allow update: if isOwner(userId) &&
+          portalId == 'current' &&
+          isValidPortal(request.resource.data, userId) &&
+          areImmutableFieldsUnchanged(['ownerUid']) &&
+          'ownerUid' in resource.data &&
+          resource.data.ownerUid == request.auth.uid &&
+          request.resource.data.ownerUid == resource.data.ownerUid;
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Default deny all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "auth": {
+    "providers": {
+      "emailPassword": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Schedule Agent",
+        "supportEmail": "amitrj82701@gmail.com",
+        "authorizedRedirectUris": [
+          "https://schedules-6514e.firebaseapp.com/__/auth/handler",
+          "https://schedules-6514e.web.app/__/auth/handler",
+          "https://schedules-6514e.web.app",
+          "http://localhost:3000/__/auth/handler",
+          "http://localhost:3000"
+        ]
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "hosting": {
+    "public": "out",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "cleanUrls": true,
+    "trailingSlash": false
+  }
+}
