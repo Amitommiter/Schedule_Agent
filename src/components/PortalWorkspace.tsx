@@ -2,7 +2,8 @@
 
 import { User } from "firebase/auth";
 import { Eye, EyeOff, RefreshCw } from "lucide-react";
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { runReducedSafeMotion } from "@/lib/motion/gsap";
 import { signOutUser } from "@/lib/firebase/auth";
 import {
   clearSavedPortalSnapshot,
@@ -205,6 +206,8 @@ export function PortalWorkspace({ user }: { user: User }) {
     );
   }, [searchQuery, sortedTimetable]);
 
+  const summaryCardRef = useRef<HTMLDivElement | null>(null);
+  const tabPanelRef = useRef<HTMLDivElement | null>(null);
   const practicalTotals = useMemo(() => {
     const rows = (snapshot?.attendance ?? []).filter(
       (r) => r.paperType.toUpperCase() === "PE"
@@ -285,6 +288,86 @@ export function PortalWorkspace({ user }: { user: User }) {
       return true;
     });
   }, [monthFilter, paperTypeFilter, snapshot]);
+
+  const syncedAt = snapshot?.syncedAt;
+
+  useEffect(() => {
+    if (!syncedAt || !summaryCardRef.current) return;
+    const card = summaryCardRef.current;
+
+    return runReducedSafeMotion(card, (g) => {
+      g.fromTo(
+        card,
+        { opacity: 0.72, y: 8 },
+        {
+          opacity: 1,
+          y: 0,
+          duration: 0.35,
+          ease: "power3.out",
+          clearProps: "transform,opacity",
+        }
+      );
+
+      card.querySelectorAll<HTMLElement>("[data-gsap-count]").forEach((el) => {
+        const target = Number(el.dataset.gsapTarget ?? "0");
+        const decimals = Number(el.dataset.gsapDecimals ?? "0");
+        const suffix = el.dataset.gsapSuffix ?? "";
+        if (!Number.isFinite(target)) return;
+
+        const state = { value: 0 };
+        g.to(state, {
+          value: target,
+          duration: 0.65,
+          ease: "power2.out",
+          onUpdate: () => {
+            el.textContent = `${
+              decimals > 0 ? state.value.toFixed(decimals) : Math.round(state.value)
+            }${suffix}`;
+          },
+          onComplete: () => {
+            el.textContent = `${
+              decimals > 0 ? Number(target.toFixed(decimals)) : target
+            }${suffix}`;
+          },
+        });
+      });
+    });
+  }, [syncedAt]);
+
+  useEffect(() => {
+    if (!syncedAt || !tabPanelRef.current) return;
+    const panel = tabPanelRef.current;
+
+    return runReducedSafeMotion(panel, (g) => {
+      g.fromTo(
+        panel,
+        { opacity: 0, y: 8 },
+        {
+          opacity: 1,
+          y: 0,
+          duration: 0.24,
+          ease: "power2.out",
+          clearProps: "transform,opacity",
+        }
+      );
+
+      const rows = panel.querySelectorAll(".portal-class-row");
+      if (rows.length > 0) {
+        g.fromTo(
+          rows,
+          { opacity: 0, y: 6 },
+          {
+            opacity: 1,
+            y: 0,
+            duration: 0.22,
+            stagger: { each: 0.02, from: "start" },
+            ease: "power2.out",
+            clearProps: "transform,opacity",
+          }
+        );
+      }
+    });
+  }, [activeTab, selectedDay, syncedAt]);
 
   async function handleSync(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -708,7 +791,7 @@ export function PortalWorkspace({ user }: { user: User }) {
             </div>
           ) : (
             <>
-              <div className="card stack-4">
+              <div ref={summaryCardRef} className="card stack-4">
                 <div className="workspace-list-head">
                   <div>
                     <p className="t-label muted">Student summary</p>
@@ -737,6 +820,12 @@ export function PortalWorkspace({ user }: { user: User }) {
                   <div className="portal-kpi">
                     <span className="t-label muted">Overall Attendance</span>
                     <strong
+                      data-gsap-count=""
+                      data-gsap-target={String(
+                        snapshot.attendanceSummary.percentIncludingMedical
+                      )}
+                      data-gsap-decimals="2"
+                      data-gsap-suffix="%"
                       className={`portal-kpi__val portal-kpi__val--${attendanceTone(
                         snapshot.attendanceSummary.percentIncludingMedical
                       )}`}
@@ -750,7 +839,13 @@ export function PortalWorkspace({ user }: { user: User }) {
                   </div>
                   <div className="portal-kpi">
                     <span className="t-label muted">Weekly Classes</span>
-                    <strong className="portal-kpi__val">
+                    <strong
+                      data-gsap-count=""
+                      data-gsap-target={String(snapshot.timetable.length)}
+                      data-gsap-decimals="0"
+                      data-gsap-suffix=""
+                      className="portal-kpi__val"
+                    >
                       {snapshot.timetable.length}
                     </strong>
                     <span className="t-small muted">
@@ -759,7 +854,17 @@ export function PortalWorkspace({ user }: { user: User }) {
                   </div>
                   <div className="portal-kpi">
                     <span className="t-label muted">Practical Classes</span>
-                    <strong className="portal-kpi__val">
+                    <strong
+                      data-gsap-count={practicalTotals.count > 0 ? "" : undefined}
+                      data-gsap-target={
+                        practicalTotals.count > 0
+                          ? String(practicalTotals.pct)
+                          : undefined
+                      }
+                      data-gsap-decimals={practicalTotals.count > 0 ? "2" : undefined}
+                      data-gsap-suffix={practicalTotals.count > 0 ? "%" : undefined}
+                      className="portal-kpi__val"
+                    >
                       {practicalTotals.count > 0
                         ? `${practicalTotals.pct}%`
                         : "—"}
@@ -807,8 +912,9 @@ export function PortalWorkspace({ user }: { user: User }) {
                 </div>
               </div>
 
-              {activeTab === "daily" && (
-                <div className="card stack-5">
+              <div ref={tabPanelRef} className="portal-tab-panel">
+                {activeTab === "daily" && (
+                  <div className="card stack-5">
                   <div className="workspace-list-head">
                     <div className="day-pill-row" role="group" aria-label="Weekday">
                       {availableDays.map((day) => (
@@ -1048,6 +1154,7 @@ export function PortalWorkspace({ user }: { user: User }) {
                   </div>
                 </div>
               )}
+              </div>
             </>
           )}
         </div>

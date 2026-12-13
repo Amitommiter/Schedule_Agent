@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react";
+import { HomeGsapMotion } from "@/components/HomeGsapMotion";
 import {
   AuthTogglesFragment,
   RulesChecklistFragment,
@@ -429,6 +430,7 @@ export default function HomePage() {
       </main>
 
       <SiteFooter currentRoute="home" />
+      <HomeGsapMotion />
     </>
   );
 }

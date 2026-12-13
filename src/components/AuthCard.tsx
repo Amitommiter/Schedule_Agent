@@ -1,7 +1,8 @@
 "use client";
 
 import { Eye, EyeOff } from "lucide-react";
-import { FormEvent, useState, useSyncExternalStore } from "react";
+import { FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { runReducedSafeMotion } from "@/lib/motion/gsap";
 import {
   formatAuthError,
   signInWithEmail,
@@ -56,6 +57,25 @@ export function AuthCard() {
   const [submitting, setSubmitting] = useState(false);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const displayNameFieldRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (mode !== "signup" || !displayNameFieldRef.current) return;
+    const el = displayNameFieldRef.current;
+    return runReducedSafeMotion(el, (g) => {
+      g.fromTo(
+        el,
+        { opacity: 0, y: 6 },
+        {
+          opacity: 1,
+          y: 0,
+          duration: 0.22,
+          ease: "power2.out",
+          clearProps: "transform,opacity",
+        }
+      );
+    });
+  }, [mode]);
 
   const busy = submitting || googleSubmitting;
 
@@ -177,7 +197,7 @@ export function AuthCard() {
 
           <form onSubmit={handleSubmit} className="sa-form" noValidate>
             {mode === "signup" && (
-              <div className="field field--full">
+              <div ref={displayNameFieldRef} className="field field--full">
                 <label htmlFor="display-name">Display name</label>
                 <input
                   id="display-name"
