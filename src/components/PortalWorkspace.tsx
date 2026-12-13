@@ -206,6 +206,8 @@ export function PortalWorkspace({ user }: { user: User }) {
     );
   }, [searchQuery, sortedTimetable]);
 
+  const workspaceBoardRef = useRef<HTMLDivElement | null>(null);
+  const syncIconRef = useRef<SVGSVGElement | null>(null);
   const summaryCardRef = useRef<HTMLDivElement | null>(null);
   const tabPanelRef = useRef<HTMLDivElement | null>(null);
   const practicalTotals = useMemo(() => {
@@ -292,21 +294,75 @@ export function PortalWorkspace({ user }: { user: User }) {
   const syncedAt = snapshot?.syncedAt;
 
   useEffect(() => {
+    if (!workspaceBoardRef.current) return;
+    const board = workspaceBoardRef.current;
+
+    return runReducedSafeMotion(board, (g) => {
+      const cols = board.querySelectorAll(":scope > .workspace-composer, :scope > .workspace-list-col");
+      if (cols.length > 0) {
+        g.fromTo(
+          cols,
+          { y: 20, opacity: 0 },
+          {
+            y: 0,
+            opacity: 1,
+            duration: 0.55,
+            stagger: 0.1,
+            ease: "power3.out",
+            clearProps: "transform,opacity",
+          }
+        );
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!syncing || !syncIconRef.current) return;
+    const icon = syncIconRef.current;
+
+    return runReducedSafeMotion(icon, (g) => {
+      g.to(icon, {
+        rotation: 360,
+        duration: 0.9,
+        repeat: -1,
+        ease: "none",
+      });
+    });
+  }, [syncing]);
+
+  useEffect(() => {
     if (!syncedAt || !summaryCardRef.current) return;
     const card = summaryCardRef.current;
 
     return runReducedSafeMotion(card, (g) => {
       g.fromTo(
         card,
-        { opacity: 0.72, y: 8 },
+        { opacity: 0.5, y: 16, scale: 0.985 },
         {
           opacity: 1,
           y: 0,
-          duration: 0.35,
-          ease: "power3.out",
+          scale: 1,
+          duration: 0.48,
+          ease: "expo.out",
           clearProps: "transform,opacity",
         }
       );
+
+      const kpis = card.querySelectorAll(".portal-kpi");
+      if (kpis.length > 0) {
+        g.fromTo(
+          kpis,
+          { y: 14, opacity: 0 },
+          {
+            y: 0,
+            opacity: 1,
+            duration: 0.45,
+            stagger: 0.08,
+            ease: "power3.out",
+            clearProps: "transform,opacity",
+          }
+        );
+      }
 
       card.querySelectorAll<HTMLElement>("[data-gsap-count]").forEach((el) => {
         const target = Number(el.dataset.gsapTarget ?? "0");
@@ -317,8 +373,8 @@ export function PortalWorkspace({ user }: { user: User }) {
         const state = { value: 0 };
         g.to(state, {
           value: target,
-          duration: 0.65,
-          ease: "power2.out",
+          duration: 0.85,
+          ease: "power3.out",
           onUpdate: () => {
             el.textContent = `${
               decimals > 0 ? state.value.toFixed(decimals) : Math.round(state.value)
@@ -341,27 +397,27 @@ export function PortalWorkspace({ user }: { user: User }) {
     return runReducedSafeMotion(panel, (g) => {
       g.fromTo(
         panel,
-        { opacity: 0, y: 8 },
+        { opacity: 0, y: 14 },
         {
           opacity: 1,
           y: 0,
-          duration: 0.24,
-          ease: "power2.out",
+          duration: 0.35,
+          ease: "power3.out",
           clearProps: "transform,opacity",
         }
       );
 
-      const rows = panel.querySelectorAll(".portal-class-row");
+      const rows = panel.querySelectorAll(".portal-class-row, .portal-table tbody tr");
       if (rows.length > 0) {
         g.fromTo(
           rows,
-          { opacity: 0, y: 6 },
+          { opacity: 0, x: -12 },
           {
             opacity: 1,
-            y: 0,
-            duration: 0.22,
-            stagger: { each: 0.02, from: "start" },
-            ease: "power2.out",
+            x: 0,
+            duration: 0.34,
+            stagger: { each: 0.025, from: "start" },
+            ease: "power3.out",
             clearProps: "transform,opacity",
           }
         );
@@ -516,7 +572,7 @@ export function PortalWorkspace({ user }: { user: User }) {
         </div>
       </div>
 
-      <div className="workspace-board">
+      <div ref={workspaceBoardRef} className="workspace-board">
         <div className="card workspace-composer">
           <div className="stack-4">
             <div>
@@ -597,7 +653,6 @@ export function PortalWorkspace({ user }: { user: User }) {
                   id="roll-no"
                   type="text"
                   required
-                  placeholder="e.g., BAP/26/244"
                   maxLength={40}
                   value={rollNo}
                   onChange={(e) => setRollNo(e.target.value)}
@@ -743,7 +798,7 @@ export function PortalWorkspace({ user }: { user: User }) {
                   disabled={syncing}
                   className="btn btn--primary sa-btn-full"
                 >
-                  <RefreshCw size={16} aria-hidden="true" />
+                  <RefreshCw ref={syncIconRef} size={16} aria-hidden="true" />
                   {syncing
                     ? "Connecting to college portal..."
                     : snapshot

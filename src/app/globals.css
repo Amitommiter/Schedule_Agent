@@ -551,3 +551,22 @@
   letter-spacing: 0.04em;
 }
 
+.gsap-scroll-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--p-accent), rgba(233, 237, 243, 0.9));
+  transform-origin: left center;
+  transform: scaleX(0);
+  z-index: 90;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gsap-scroll-progress {
+    display: none;
+  }
+}
+
